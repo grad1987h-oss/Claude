@@ -1,0 +1,46 @@
+# hvcli — пример конфигурации
+# Скопируйте в ~/.config/hvcli/config.yaml и заполните.
+
+gateway:
+  # IP-адрес Gateway VM (WAN-адрес, доступный с хоста гипервизора)
+  host: "192.168.122.X"
+  user: "ubuntu"
+  # Путь к приватному SSH-ключу
+  identity_file: "~/.ssh/id_ed25519"
+  port: 22
+  # Таймаут подключения (секунд)
+  ssh_timeout: 10
+  # Таймаут выполнения команды (секунд)
+  cmd_timeout: 15
+
+interfaces:
+  # Имена интерфейсов на Gateway VM
+  nat: "enp1s0"        # WAN (NAT через libvirt)
+  openvpn: "tun0"      # OpenVPN-туннель к собственному VPS
+  ivpn: "wg0"          # WireGuard (купленный IVPN)
+  lan: "enp7s0"        # LAN-интерфейс (сторона ВМ)
+
+networks:
+  # Список внутренних сетей (для отображения в TUI)
+  # Записи добавляются автоматически при первом обнаружении ВМ
+  # или можно заполнить вручную:
+  # - cidr: "192.168.10.0/24"
+  #   name: "net10"
+
+routing:
+  # Интервал обновления данных в TUI (секунд)
+  refresh_interval: 3
+  # Политики маршрутизации: имя/IP ВМ → канал (nat/openvpn/ivpn)
+  # Заполняется автоматически при использовании hvcli
+  policies: {}
+  #   bot: ivpn
+  #   scraper: nat
+  #   worker: openvpn
+
+vpn:
+  # Имя OpenVPN-конфига (файл /etc/openvpn/<name>.conf на шлюзе)
+  openvpn_config: "myvps"
+  # WireGuard-интерфейс для IVPN
+  wireguard_if: "wg0"
+  # IP для проверки VPN-соединения (пингуется через каждый канал)
+  health_check_ip: "8.8.8.8"
