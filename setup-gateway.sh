@@ -26,9 +26,30 @@ echo -e "${CYAN}  hvcli — Настройка Gateway VM${NC}"
 hr
 echo ""
 
+# ── проверка на повторный запуск ─────────────────────────────────────────────
+ALREADY_CONFIGURED=false
+if [[ -d /etc/hvcli ]] || systemctl is-enabled hvcli-routes.service &>/dev/null; then
+    ALREADY_CONFIGURED=true
+    warn "Обнаружена существующая конфигурация hvcli!"
+    echo -e "  Найдено:"
+    [[ -d /etc/hvcli ]]     && echo -e "    ${YELLOW}→${NC} /etc/hvcli/"
+    [[ -f /etc/hvcli/routes.conf ]] && echo -e "    ${YELLOW}→${NC} /etc/hvcli/routes.conf"
+    systemctl is-enabled hvcli-routes.service &>/dev/null && echo -e "    ${YELLOW}→${NC} hvcli-routes.service"
+    systemctl is-enabled hvcli-vpn-watchdog.timer &>/dev/null && echo -e "    ${YELLOW}→${NC} hvcli-vpn-watchdog.timer"
+    [[ -f /etc/sudoers.d/hvcli ]] && echo -e "    ${YELLOW}→${NC} /etc/sudoers.d/hvcli"
+    echo ""
+    ask "Перенастроить? Существующие правила маршрутизации будут сохранены. (y/n) [n]:"; read -r RECONF
+    RECONF="${RECONF:-n}"
+    if [[ "$RECONF" != "y" && "$RECONF" != "Y" ]]; then
+        echo "Отменено."
+        exit 0
+    fi
+    echo ""
+fi
+
 # ── сбор информации ──────────────────────────────────────────────────────────
 echo -e "${CYAN}Интерфейсы:${NC}"
-ip link show | awk '/^[0-9]+:/{name=$2; sub(/:$/,"",name)} /inet /{print "  " name "\t" $2}' 2>/dev/null || ip link show | grep -E '^[0-9]+:'
+ip -br addr show 2>/dev/null || ip link show | grep -E '^[0-9]+:'
 echo ""
 
 ask "WAN-интерфейс (интернет, напр. enp1s0):"; read -r WAN_IF
@@ -48,12 +69,24 @@ OVPN_TUN="${OVPN_TUN:-tun0}"
 
 echo ""
 hr
-info "Устанавливаем пакеты..."
+info "Проверяем пакеты..."
 hr
 
-apt-get update -q
-apt-get install -y -q nftables dnsmasq conntrack python3 iproute2
-ok "Пакеты установлены"
+PKGS_NEEDED=""
+for pkg in nftables dnsmasq conntrack python3 iproute2; do
+    if ! dpkg -l "$pkg" &>/dev/null; then
+        PKGS_NEEDED="$PKGS_NEEDED $pkg"
+    fi
+done
+
+if [[ -n "$PKGS_NEEDED" ]]; then
+    info "Устанавливаем:${PKGS_NEEDED}"
+    apt-get update -q
+    apt-get install -y -q $PKGS_NEEDED
+    ok "Пакеты установлены"
+else
+    ok "Все необходимые пакеты уже установлены"
+fi
 
 # ── директория конфигов hvcli ────────────────────────────────────────────────
 mkdir -p /etc/hvcli
@@ -95,6 +128,15 @@ fi
 
 # ── systemd сервис: hvcli-routes ─────────────────────────────────────────────
 hr
+if systemctl is-enabled hvcli-routes.service &>/dev/null; then
+    warn "Сервис hvcli-routes.service уже существует."
+    ask "Перезаписать? (y/n) [y]:"; read -r OVERWRITE_ROUTES
+    OVERWRITE_ROUTES="${OVERWRITE_ROUTES:-y}"
+    if [[ "$OVERWRITE_ROUTES" != "y" && "$OVERWRITE_ROUTES" != "Y" ]]; then
+        ok "hvcli-routes.service — пропущено"
+    fi
+fi
+if [[ "${OVERWRITE_ROUTES:-y}" == "y" || "${OVERWRITE_ROUTES:-y}" == "Y" ]]; then
 info "Создание сервиса hvcli-routes (восстановление ip rule при перезагрузке)..."
 hr
 
@@ -112,7 +154,7 @@ def run(cmd):
 def flush_hvcli_rules():
     result = run("ip rule list")
     for line in result.stdout.splitlines():
-        if "lookup hvcli_" in line or "lookup 10" in line:
+        if "lookup hvcli_" in line or "lookup 100" in line or "lookup 101" in line or "lookup 102" in line:
             prio = line.split(":")[0].strip()
             run(f"ip rule del priority {prio} 2>/dev/null || true")
 
@@ -160,9 +202,20 @@ EOF
 systemctl daemon-reload
 systemctl enable hvcli-routes.service
 ok "Сервис hvcli-routes.service создан и включён"
+fi # конец блока OVERWRITE_ROUTES
 
 # ── systemd сервис: hvcli-vpn-watchdog ──────────────────────────────────────
 hr
+OVERWRITE_WATCHDOG="y"
+if systemctl is-enabled hvcli-vpn-watchdog.timer &>/dev/null; then
+    warn "Сервис hvcli-vpn-watchdog.timer уже существует."
+    ask "Перезаписать? (y/n) [y]:"; read -r OVERWRITE_WATCHDOG
+    OVERWRITE_WATCHDOG="${OVERWRITE_WATCHDOG:-y}"
+    if [[ "$OVERWRITE_WATCHDOG" != "y" && "$OVERWRITE_WATCHDOG" != "Y" ]]; then
+        ok "hvcli-vpn-watchdog — пропущено"
+    fi
+fi
+if [[ "$OVERWRITE_WATCHDOG" == "y" || "$OVERWRITE_WATCHDOG" == "Y" ]]; then
 info "Создание VPN watchdog (автопереподключение OpenVPN/IVPN)..."
 hr
 
@@ -222,7 +275,7 @@ def check_openvpn():
     if rc2 == 0:
         log(f"OpenVPN ({svc}): перезапущен успешно")
     else:
-        log(f"OpenVPN ({svc}): ОШИБКА после перезапуска", file=sys.stderr)
+        log(f"OpenVPN ({svc}): ОШИБКА после перезапуска")
 
 def check_wireguard():
     if not WG_IF:
@@ -276,12 +329,24 @@ EOF
 systemctl daemon-reload
 systemctl enable --now hvcli-vpn-watchdog.timer
 ok "Сервис hvcli-vpn-watchdog.timer создан и запущен"
+fi # конец блока OVERWRITE_WATCHDOG
 
 # ── sudoers для hvcli SSH-пользователя ──────────────────────────────────────
 hr
 info "Настройка sudoers для удалённого управления..."
 hr
 
+if [[ -f /etc/sudoers.d/hvcli ]]; then
+    warn "Файл /etc/sudoers.d/hvcli уже существует:"
+    echo -e "  ${CYAN}$(head -3 /etc/sudoers.d/hvcli)${NC}"
+    ask "Перезаписать? (y/n) [y]:"; read -r OVERWRITE_SUDOERS
+    OVERWRITE_SUDOERS="${OVERWRITE_SUDOERS:-y}"
+    if [[ "$OVERWRITE_SUDOERS" != "y" && "$OVERWRITE_SUDOERS" != "Y" ]]; then
+        ok "sudoers — пропущено"
+    fi
+fi
+
+if [[ "${OVERWRITE_SUDOERS:-y}" == "y" || "${OVERWRITE_SUDOERS:-y}" == "Y" ]]; then
 ask "Пользователь SSH для hvcli (напр. ubuntu):"; read -r HVCLI_USER
 
 cat > /etc/sudoers.d/hvcli << EOF
@@ -303,6 +368,7 @@ ${HVCLI_USER} ALL=(ALL) NOPASSWD: \\
 EOF
 chmod 0440 /etc/sudoers.d/hvcli
 ok "sudoers /etc/sudoers.d/hvcli создан для пользователя ${HVCLI_USER}"
+fi # конец блока OVERWRITE_SUDOERS
 
 # ── итоговый статус ──────────────────────────────────────────────────────────
 echo ""

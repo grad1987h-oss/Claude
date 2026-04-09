@@ -28,6 +28,32 @@ echo -e "${CYAN}  Весь трафик будет идти только чер�
 hr
 echo ""
 
+# ── проверка на повторный запуск ─────────────────────────────────────────────
+ALREADY_CONFIGURED=false
+if nft list table inet hvcli_lockdown &>/dev/null; then
+    ALREADY_CONFIGURED=true
+fi
+
+if $ALREADY_CONFIGURED; then
+    warn "Обнаружена существующая конфигурация hvcli!"
+    echo -e "  Найдено:"
+    nft list table inet hvcli_lockdown &>/dev/null && echo -e "    ${YELLOW}→${NC} nftables: таблица hvcli_lockdown"
+    ip route show default 2>/dev/null | head -1 | while read -r line; do
+        echo -e "    ${YELLOW}→${NC} Маршрут: $line"
+    done
+    if [[ -f /etc/netplan/00-hvcli.yaml ]]; then
+        echo -e "    ${YELLOW}→${NC} Netplan: /etc/netplan/00-hvcli.yaml"
+    fi
+    echo ""
+    ask "Перенастроить? (y/n) [n]:"; read -r RECONF
+    RECONF="${RECONF:-n}"
+    if [[ "$RECONF" != "y" && "$RECONF" != "Y" ]]; then
+        echo "Отменено."
+        exit 0
+    fi
+    echo ""
+fi
+
 # ── определение ОС ───────────────────────────────────────────────────────────
 OS_ID="unknown"
 if [[ -f /etc/os-release ]]; then
@@ -91,9 +117,21 @@ fi
 # ── установка зависимостей ───────────────────────────────────────────────────
 step "Шаг 2: Установка пакетов"
 
-apt-get update -q
-apt-get install -y -q nftables dnsutils iproute2
-ok "Пакеты установлены"
+PKGS_NEEDED=""
+for pkg in nftables dnsutils iproute2; do
+    if ! dpkg -l "$pkg" &>/dev/null; then
+        PKGS_NEEDED="$PKGS_NEEDED $pkg"
+    fi
+done
+
+if [[ -n "$PKGS_NEEDED" ]]; then
+    info "Устанавливаем:${PKGS_NEEDED}"
+    apt-get update -q
+    apt-get install -y -q $PKGS_NEEDED
+    ok "Пакеты установлены"
+else
+    ok "Все необходимые пакеты уже установлены"
+fi
 
 # ── настройка сети ───────────────────────────────────────────────────────────
 step "Шаг 3: Настройка сети"
@@ -101,16 +139,29 @@ step "Шаг 3: Настройка сети"
 if $NETPLAN_AVAILABLE; then
     NETPLAN_DIR="/etc/netplan"
     # Найти существующий конфиг или создать новый
-    EXISTING=$(ls ${NETPLAN_DIR}/*.yaml 2>/dev/null | head -1 || true)
+    EXISTING=$(find "${NETPLAN_DIR}" -maxdepth 1 -name '*.yaml' 2>/dev/null | head -1 || true)
     if [[ -n "$EXISTING" ]]; then
         NETPLAN_FILE="$EXISTING"
         info "Найден существующий конфиг: ${NETPLAN_FILE}"
-        cp "${NETPLAN_FILE}" "${NETPLAN_FILE}.bak"
-        ok "Резервная копия: ${NETPLAN_FILE}.bak"
+        # Показываем текущую конфигурацию
+        echo -e "  ${CYAN}Текущий netplan:${NC}"
+        sed 's/^/    /' "$NETPLAN_FILE"
+        echo ""
+        ask "Перезаписать ${NETPLAN_FILE}? (y/n) [y]:"; read -r OVERWRITE_NETPLAN
+        OVERWRITE_NETPLAN="${OVERWRITE_NETPLAN:-y}"
+        if [[ "$OVERWRITE_NETPLAN" != "y" && "$OVERWRITE_NETPLAN" != "Y" ]]; then
+            ok "Netplan — пропущено (оставлен текущий конфиг)"
+            NETPLAN_SKIP=true
+        fi
+        if [[ "${NETPLAN_SKIP:-false}" != "true" ]]; then
+            cp "${NETPLAN_FILE}" "${NETPLAN_FILE}.bak"
+            ok "Резервная копия: ${NETPLAN_FILE}.bak"
+        fi
     else
         NETPLAN_FILE="${NETPLAN_DIR}/00-hvcli.yaml"
     fi
 
+    if [[ "${NETPLAN_SKIP:-false}" != "true" ]]; then
     cat > "$NETPLAN_FILE" << NETPLAN
 network:
   version: 2
@@ -134,12 +185,29 @@ NETPLAN
     info "Применяем netplan..."
     netplan apply
     ok "Netplan применён"
+    fi # конец NETPLAN_SKIP
 
 else
     # Для систем без netplan — /etc/network/interfaces
     info "Netplan не найден, используем /etc/network/interfaces"
     IFACES_FILE="/etc/network/interfaces"
+    IFACES_SKIP=false
+
+    # Проверяем есть ли уже конфигурация этого интерфейса
+    if grep -q "iface ${VM_IF}" "$IFACES_FILE" 2>/dev/null; then
+        warn "Интерфейс ${VM_IF} уже настроен в ${IFACES_FILE}"
+        grep -A5 "iface ${VM_IF}" "$IFACES_FILE" | sed 's/^/    /'
+        ask "Перезаписать? (y/n) [y]:"; read -r OVERWRITE_IFACES
+        OVERWRITE_IFACES="${OVERWRITE_IFACES:-y}"
+        if [[ "$OVERWRITE_IFACES" != "y" && "$OVERWRITE_IFACES" != "Y" ]]; then
+            ok "/etc/network/interfaces — пропущено"
+            IFACES_SKIP=true
+        fi
+    fi
+
+    if [[ "$IFACES_SKIP" != "true" ]]; then
     cp "${IFACES_FILE}" "${IFACES_FILE}.bak" 2>/dev/null || true
+    ok "Резервная копия: ${IFACES_FILE}.bak"
 
     # Убираем старую конфигурацию интерфейса
     sed -i "/^auto ${VM_IF}/,/^$/d" "$IFACES_FILE" 2>/dev/null || true
@@ -158,10 +226,24 @@ IFACES
     info "Перезапускаем networking..."
     systemctl restart networking 2>/dev/null || ifup "$VM_IF" 2>/dev/null || true
     ok "Сеть перезапущена"
+    fi # конец IFACES_SKIP
 fi
 
 # ── блокировка обхода шлюза (nftables) ───────────────────────────────────────
 step "Шаг 4: Блокировка обхода Gateway (nftables)"
+
+NFT_SKIP=false
+if nft list table inet hvcli_lockdown &>/dev/null; then
+    warn "Правила nftables (hvcli_lockdown) уже существуют."
+    ask "Перезаписать? (y/n) [y]:"; read -r OVERWRITE_NFT
+    OVERWRITE_NFT="${OVERWRITE_NFT:-y}"
+    if [[ "$OVERWRITE_NFT" != "y" && "$OVERWRITE_NFT" != "Y" ]]; then
+        ok "nftables — пропущено (оставлены текущие правила)"
+        NFT_SKIP=true
+    fi
+fi
+
+if [[ "$NFT_SKIP" != "true" ]]; then
 
 # Извлекаем подсеть шлюза
 GW_NETWORK=$(python3 -c "
@@ -224,18 +306,43 @@ systemctl restart nftables
 ok "nftables правила применены и включены при загрузке"
 ok "Блокировка: DNS только через ${GW_IP}, выход только через ${GW_IP}"
 
+fi # конец NFT_SKIP
+
 # ── resolv.conf ──────────────────────────────────────────────────────────────
 step "Шаг 5: DNS"
 
+DNS_SKIP=false
+# Проверяем текущий DNS
+CURRENT_DNS=$(grep -v '^#' /etc/resolv.conf 2>/dev/null | grep nameserver | head -1 | awk '{print $2}')
+if [[ "$CURRENT_DNS" == "$DNS_IP" ]]; then
+    ok "DNS уже настроен на ${DNS_IP} — пропускаем"
+    DNS_SKIP=true
+elif [[ -n "$CURRENT_DNS" ]]; then
+    warn "DNS уже настроен: nameserver ${CURRENT_DNS}"
+    ask "Перенастроить на ${DNS_IP}? (y/n) [y]:"; read -r OVERWRITE_DNS
+    OVERWRITE_DNS="${OVERWRITE_DNS:-y}"
+    if [[ "$OVERWRITE_DNS" != "y" && "$OVERWRITE_DNS" != "Y" ]]; then
+        ok "DNS — пропущено"
+        DNS_SKIP=true
+    fi
+fi
+
+if [[ "$DNS_SKIP" != "true" ]]; then
 # Отключаем systemd-resolved если мешает
 if systemctl is-active systemd-resolved &>/dev/null; then
-    systemctl disable --now systemd-resolved 2>/dev/null || true
-    rm -f /etc/resolv.conf
-    info "systemd-resolved отключён"
+    warn "systemd-resolved активен, будет отключён для прямого DNS."
+    ask "Отключить systemd-resolved? (y/n) [y]:"; read -r DISABLE_RESOLVED
+    DISABLE_RESOLVED="${DISABLE_RESOLVED:-y}"
+    if [[ "$DISABLE_RESOLVED" == "y" || "$DISABLE_RESOLVED" == "Y" ]]; then
+        systemctl disable --now systemd-resolved 2>/dev/null || true
+        rm -f /etc/resolv.conf
+        info "systemd-resolved отключён"
+    fi
 fi
 
 echo "nameserver ${DNS_IP}" > /etc/resolv.conf
 ok "DNS настроен: ${DNS_IP}"
+fi # конец DNS_SKIP
 
 # ── проверка ─────────────────────────────────────────────────────────────────
 step "Шаг 6: Проверка подключения"
@@ -261,7 +368,7 @@ check "Ping gateway (${GW_IP})" \
     "ping -c 1 -W 3 ${GW_IP}"
 
 check "Ping внешний (8.8.8.8)" \
-    "ping -c 1 -W 5 ${GW_IP} && ping -c 1 -W 5 8.8.8.8"
+    "ping -c 1 -W 5 8.8.8.8"
 
 check "DNS-запрос через gateway" \
     "dig +short +timeout=5 google.com @${DNS_IP} | grep -E '^[0-9]+\.[0-9]+'"

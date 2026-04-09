@@ -112,7 +112,7 @@ class ControlsWidget(Widget):
             self.status_msg = "✗ Нет активных ВМ"
             return
         route = self.selected_route()
-        self.post_message(RouteChanged(vm.vm_ip if hasattr(vm, "vm_ip") else vm.ip, route))
+        self.post_message(RouteChanged(vm.ip, route))
 
     def set_status(self, msg: str) -> None:
         self.status_msg = msg

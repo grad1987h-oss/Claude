@@ -108,12 +108,13 @@ class DataCollector:
         # Персистентность: обновляем /etc/hvcli/routes.conf
         # Читаем, фильтруем старую запись, добавляем новую
         read_r = self._ssh.sudo("cat /etc/hvcli/routes.conf 2>/dev/null || echo ''")
-        lines = [l for l in read_r.stdout.splitlines() if not l.startswith(vm_ip)]
+        lines = [l for l in read_r.stdout.splitlines() if l.strip() and not l.startswith(vm_ip)]
         lines.append(f"{vm_ip}  {table_id}")
         new_content = "\n".join(lines) + "\n"
-        # Записываем через tee
-        escaped = new_content.replace("'", "'\\''")
-        self._ssh.sudo(f"bash -c \"echo '{escaped}' | sudo tee /etc/hvcli/routes.conf > /dev/null\"")
+        # Записываем через printf + tee (безопаснее чем echo с одинарными кавычками)
+        import base64
+        encoded = base64.b64encode(new_content.encode()).decode()
+        self._ssh.sudo(f"bash -c 'echo {encoded} | base64 -d | tee /etc/hvcli/routes.conf > /dev/null'")
 
         return True
 

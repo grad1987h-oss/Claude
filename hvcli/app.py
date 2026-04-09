@@ -1,7 +1,6 @@
 """Textual TUI-приложение hvcli — btop-стиль монитор шлюза."""
 from __future__ import annotations
 
-import asyncio
 import threading
 import time
 from typing import Optional
@@ -9,7 +8,7 @@ from typing import Optional
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.widgets import Footer, Header, Static
-from textual.containers import Vertical, Horizontal
+from textual.containers import Horizontal
 
 from .collector import DataCollector, GatewayData
 from .config import Config, save_policy
@@ -74,7 +73,7 @@ class HvcliApp(App):
         super().__init__()
         self.config = config
         self._collector = DataCollector(config)
-        self._update_timer: Optional[asyncio.TimerHandle] = None
+        self._update_timer = None
 
     # ── Сборка UI ─────────────────────────────────────────────────────────────
 

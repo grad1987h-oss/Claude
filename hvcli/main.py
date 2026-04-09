@@ -1,6 +1,7 @@
 """Точка входа hvcli."""
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -8,15 +9,24 @@ from pathlib import Path
 def main() -> None:
     from .config import load, ConfigError
 
-    # Позволяем передать путь к конфигу аргументом
+    parser = argparse.ArgumentParser(
+        prog="hvcli",
+        description="TUI-монитор и контроллер Gateway VM (btop-стиль)",
+    )
+    parser.add_argument(
+        "-c", "--config",
+        type=Path,
+        default=None,
+        help="Путь к конфигу YAML (по умолчанию ~/.config/hvcli/config.yaml)",
+    )
+    args = parser.parse_args()
+
     cfg_path = None
-    if len(sys.argv) > 1:
-        p = Path(sys.argv[1])
-        if p.exists():
-            cfg_path = p
-        else:
-            print(f"Файл конфига не найден: {p}", file=sys.stderr)
+    if args.config:
+        if not args.config.exists():
+            print(f"Файл конфига не найден: {args.config}", file=sys.stderr)
             sys.exit(1)
+        cfg_path = args.config
 
     try:
         config = load(cfg_path)
